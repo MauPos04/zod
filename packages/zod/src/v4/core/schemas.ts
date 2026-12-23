@@ -4820,6 +4820,107 @@ function partPattern(schema: $ZodType): string | undefined {
   return leafPattern(schema);
 }
 
+// a part's source made safe to concatenate: alternation anchors dropped, and a top-level `|` wrapped in `(?:...)`
+function templatePart(source: string): string {
+  let end = source.length;
+  if (source[end - 1] === "$") {
+    let slashes = 0;
+    while (source[end - 2 - slashes] === "\\") slashes++;
+    if (slashes % 2 === 0) end--;
+  }
+  const src = source.slice(source.startsWith("^") ? 1 : 0, end);
+
+  const isQuantified = (i: number): boolean => {
+    const c = src[i];
+    if (c === "*" || c === "+" || c === "?") return true;
+    // `{` is a literal unless it opens `{n}`, `{n,}` or `{n,m}`
+    return c === "{" && /^\{\d+(,\d*)?\}/.test(src.slice(i, i + 20));
+  };
+  // whether a group closing at `close` ends the part, or ends an alternative of a group that does, through unquantified groups only
+  const endsPart = (close: number): boolean => {
+    for (let i = close; i < src.length; ) {
+      if (isQuantified(i + 1)) return false;
+      const next = src[i + 1];
+      if (next === undefined) return true;
+      if (next === ")") {
+        i++;
+        continue;
+      }
+      if (next !== "|") return false;
+      // skip the rest of the enclosing group, whose own alternatives end where it closes
+      let depth = 0;
+      let inClass = false;
+      for (i += 2; i < src.length; i++) {
+        const c = src[i];
+        if (c === "\\") i++;
+        else if (inClass) inClass = c !== "]";
+        else if (c === "[") inClass = true;
+        else if (c === "(") depth++;
+        else if (c === ")" && depth-- === 0) break;
+      }
+      if (i >= src.length) return false;
+    }
+    return false;
+  };
+
+  // whether each open group is a lookaround
+  const groups: boolean[] = [];
+  let out = "";
+  let topLevelAlternation = false;
+  let inClass = false;
+  // inside a character class, a leading `]` is a literal
+  let classStart = false;
+  // whether only group openings and `|` precede, so a `^` here anchors the start of the part
+  let atPartStart = true;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i]!;
+    if (c === "\\") {
+      out += src.slice(i, i + 2);
+      i++;
+      classStart = false;
+    } else if (inClass) {
+      out += c;
+      if (c === "]" && !classStart) inClass = false;
+      classStart = classStart && c === "^";
+      continue;
+    } else if (c === "[") {
+      inClass = true;
+      classStart = true;
+      out += c;
+    } else if (c === "(") {
+      let head = "(";
+      if (src[i + 1] === "?") {
+        const kind = src[i + 2];
+        if (kind === ":" || kind === "=" || kind === "!") head = src.slice(i, i + 3);
+        else if (kind === "<")
+          head = src[i + 3] === "=" || src[i + 3] === "!" ? src.slice(i, i + 4) : src.slice(i, src.indexOf(">", i) + 1);
+      }
+      groups.push(head === "(?=" || head === "(?!" || head === "(?<=" || head === "(?<!");
+      out += head;
+      i += head.length - 1;
+      continue;
+    } else if (c === "|") {
+      if (groups.length === 0) topLevelAlternation = true;
+      out += c;
+      atPartStart = true;
+      continue;
+    } else if (c === "^") {
+      if (atPartStart) continue;
+      out += c;
+    } else if (c === "$") {
+      const next = src[i + 1];
+      if (next === undefined || next === "|") continue;
+      if (next === ")" && !groups.includes(true) && endsPart(i + 1)) continue;
+      out += c;
+    } else {
+      if (c === ")") groups.pop();
+      out += c;
+    }
+    atPartStart = false;
+  }
+  return topLevelAlternation ? `(?:${out})` : out;
+}
+
 const catchAll = /^\[\\s\\S\](?:\*|\{(\d+),\})$/;
 const loneBackslash = /(?:^|[^\\])(?:\\\\)*\\$/;
 
@@ -4845,7 +4946,7 @@ function templateSources(parts: $ZodTemplateLiteralPart[]): [string, string] {
       if (!source) {
         throw new Error(`Invalid template literal part, no pattern found: ${[...(part as any)._zod.traits].shift()}`);
       }
-      src = util.cleanRegex(source);
+      src = templatePart(source);
       any = catchAll.exec(src);
       // a lone trailing backslash would escape the catch-all's first character
       if (any && loneBackslash.test(regexParts.join(""))) any = null;

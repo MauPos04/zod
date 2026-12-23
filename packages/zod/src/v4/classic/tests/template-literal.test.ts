@@ -577,7 +577,7 @@ test("regexes", () => {
     `"^(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:))$"`
   );
   expect(mac._zod.pattern.source).toMatchInlineSnapshot(
-    `"^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$|^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$"`
+    `"^(?:(?:[0-9A-F]{2}:){5}[0-9A-F]{2}|(?:[0-9a-f]{2}:){5}[0-9a-f]{2})$"`
   );
   expect(ulid._zod.pattern.source).toMatchInlineSnapshot(`"^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$"`);
   expect(uuid._zod.pattern.source).toMatchInlineSnapshot(
@@ -871,4 +871,104 @@ test("an empty part does not hide a lone trailing backslash from the catch-all r
       expect([s, schema.safeParse(s).success]).toEqual([s, schema._zod.pattern.test(s)]);
     }
   }
+});
+
+// #6859: a part's top-level alternation must not reach the neighboring parts, and the anchors between a part's alternatives (`^A$|^B$`, as in z.mac()) must not pin them to the string boundaries
+test("a part's alternation is scoped to the part", () => {
+  const mac = z.templateLiteral(["<", z.mac(), ">"]);
+  expect(mac.safeParse("<00:1A:2B:3C:4D:5E>").success).toBe(true);
+  expect(mac.safeParse("<00:1a:2b:3c:4d:5e>").success).toBe(true);
+  expect(mac.safeParse("00:1a:2b:3c:4d:5e>").success).toBe(false);
+  expect(mac.safeParse("<00:1a:2b:3c:4d:5e").success).toBe(false);
+  expect(mac.safeParse("<00:1A:2b:3C:4D:5E>").success).toBe(false);
+
+  const ab = z.templateLiteral(["x-", z.stringFormat("a-or-b", /a|b/), "-y"]);
+  expect(ab.safeParse("x-a-y").success).toBe(true);
+  expect(ab.safeParse("x-b-y").success).toBe(true);
+  expect(ab.safeParse("x-a").success).toBe(false);
+  expect(ab.safeParse("b-y").success).toBe(false);
+  expect(ab._zod.pattern.source).toBe("^x-(?:a|b)-y$");
+
+  // `(?:a)|(b)` starts with `(` and ends with `)`, yet its `|` is top-level
+  const split = z.templateLiteral(["<", z.string().regex(/(?:a)|(b)/), ">"]);
+  expect(split.safeParse("<a>").success).toBe(true);
+  expect(split.safeParse("<b>").success).toBe(true);
+  expect(split.safeParse("<a").success).toBe(false);
+  expect(split.safeParse("b>").success).toBe(false);
+
+  // an empty alternative and a quantified alternative stay inside the part
+  const emptyAlt = z.templateLiteral(["<", z.string().regex(/a|/), ">"]);
+  expect(emptyAlt.safeParse("<>").success).toBe(true);
+  expect(emptyAlt.safeParse("<a>").success).toBe(true);
+  expect(emptyAlt.safeParse("<").success).toBe(false);
+  const quantified = z.templateLiteral(["<", z.string().regex(/ab+|c?/), ">"]);
+  expect(quantified.safeParse("<abbb>").success).toBe(true);
+  expect(quantified.safeParse("<>").success).toBe(true);
+  expect(quantified.safeParse("c>").success).toBe(false);
+
+  // a `|` inside a group, a character class or an escape is not a top-level alternation, so the part is not wrapped
+  expect(z.templateLiteral(["<", z.string().regex(/(?:a|b)/), ">"])._zod.pattern.source).toBe("^<(?:a|b)>$");
+  expect(z.templateLiteral(["<", z.string().regex(/[|]/), ">"])._zod.pattern.source).toBe("^<[|]>$");
+  expect(z.templateLiteral(["<", z.string().regex(/a\|b/), ">"])._zod.pattern.source).toBe("^<a\\|b>$");
+
+  // mac under wrappers, unions and nesting
+  for (const part of [
+    z.mac().optional(),
+    z.mac().nullable(),
+    z.mac().nullish(),
+    z.lazy(() => z.mac()),
+    z.union([z.mac(), z.literal("none")]),
+  ]) {
+    const schema = z.templateLiteral(["<", part, ">"]);
+    expect(schema.safeParse("<00:1a:2b:3c:4d:5e>").success).toBe(true);
+    expect(schema.safeParse("<00:1A:2B:3C:4D:5E>").success).toBe(true);
+    expect(schema.safeParse("00:1a:2b:3c:4d:5e>").success).toBe(false);
+    expect(schema.safeParse("<00:1a:2b:3c:4d:5e").success).toBe(false);
+  }
+  expect(z.templateLiteral(["<", z.mac().optional(), ">"]).safeParse("<>").success).toBe(true);
+  expect(z.templateLiteral(["<", z.mac().nullable(), ">"]).safeParse("<null>").success).toBe(true);
+
+  const nested = z.templateLiteral(["<", z.templateLiteral(["[", z.mac(), "]"]), ">"]);
+  expect(nested.safeParse("<[00:1a:2b:3c:4d:5e]>").success).toBe(true);
+  expect(nested.safeParse("[00:1a:2b:3c:4d:5e]>").success).toBe(false);
+
+  // a `$` that closes a lookahead is not an alternative boundary
+  const host = z.templateLiteral([z.hostname()]);
+  expect(host.safeParse("example.com").success).toBe(true);
+  expect(host.safeParse("a".repeat(300)).success).toBe(false);
+
+  // anchors inside a quantified group, or inside a group followed by more pattern, still constrain the part
+  const repeated = z.templateLiteral(["<", z.string().regex(/(a$)*b/), ">"]);
+  expect(repeated.safeParse("<b>").success).toBe(true);
+  expect(repeated.safeParse("<aab>").success).toBe(false);
+  const optional = z.templateLiteral(["<", z.string().regex(/(?:a$)?b/), ">"]);
+  expect(optional.safeParse("<b>").success).toBe(true);
+  expect(optional.safeParse("<ab>").success).toBe(false);
+  const plus = z.templateLiteral(["<", z.string().regex(/(a$)+/), ">"]);
+  expect(plus.safeParse("<a>").success).toBe(false);
+  expect(plus.safeParse("<aa>").success).toBe(false);
+  const followed = z.templateLiteral(["<", z.string().regex(/(a$)b/), ">"]);
+  expect(followed.safeParse("<ab>").success).toBe(false);
+  // a `$` before `)` is dropped when its group ends the part through unquantified groups
+  expect(z.templateLiteral(["<", z.string().regex(/((a$))/), ">"]).safeParse("<a>").success).toBe(true);
+  expect(z.templateLiteral(["<", z.string().regex(/b|(a$)/), ">"]).safeParse("<a>").success).toBe(true);
+
+  // a `^` after a group opening is dropped only when it anchors the start of the part
+  const midAnchor = z.templateLiteral(["<", z.string().regex(/x(?:^y)/), ">"]);
+  expect(midAnchor.safeParse("<xy>").success).toBe(false);
+  expect(midAnchor._zod.pattern.source).toBe("^<x(?:^y)>$");
+  expect(z.templateLiteral(["<", z.string().regex(/(?:^a)b/), ">"]).safeParse("<ab>").success).toBe(true);
+
+  // an escaped trailing `$` is a literal, not an anchor
+  const dollar = z.templateLiteral(["<", z.string().regex(/a\$/), ">"]);
+  expect(dollar.safeParse("<a$>").success).toBe(true);
+  expect(dollar._zod.pattern.source).toBe("^<a\\$>$");
+
+  // #6835: a part whose regex ends in an escaped `$` keeps it
+  const price = z.templateLiteral([z.string().regex(/^a\$/), z.string()]);
+  expect(price.safeParse("a$zz").success).toBe(true);
+  expect(z.toJSONSchema(price)).toMatchObject({ pattern: "^a\\$[\\s\\S]{0,}$" });
+
+  // the JSON Schema pattern carries the grouped part
+  expect(z.toJSONSchema(ab)).toMatchObject({ pattern: "^x-(?:a|b)-y$" });
 });
